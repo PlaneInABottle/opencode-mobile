@@ -2,10 +2,7 @@ package ai.opencode.feature.settings.connection
 
 import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
-import android.graphics.Bitmap
-import android.graphics.BitmapShader
-import android.graphics.RuntimeShader
-import android.graphics.Shader
+import android.graphics.Paint
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -15,18 +12,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -35,9 +35,9 @@ import kotlin.math.sqrt
  * sweep, with an erase gap ahead of the pen and older beats fading. Green while connected, orange
  * while slow or unstable, pearl or ink while reconnecting or switching, and red only while offline.
  *
- * One AGSL [RuntimeShader] rect ([ConnectionScopeShaders]) over the CPU-lit field, ticked at 30
- * fps. It stops drawing off screen and when the app isn't resumed; under reduce motion it's a still
- * trace redrawn only when the status changes.
+ * One AGSL rect ([ConnectionScopeShaders]) over the CPU-lit field on API 33+, or Canvas dots on
+ * older devices, ticked at 30 fps. It stops drawing off screen and when the app isn't resumed;
+ * under reduce motion it's a still trace redrawn only when the status changes.
  */
 @Composable
 fun ConnectionScopeView(monitor: ConnectionMonitor, isHidden: Boolean, modifier: Modifier = Modifier) {
@@ -166,12 +166,9 @@ internal class ConnectionScopeRenderer {
     var highContrast = false
 
     private val raster = ConnectionTraceRaster()
-    private val shader = RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT)
-    private val brush = ShaderBrush(shader)
+    private val shader: ConnectionScopeShader? = newConnectionScopeShader()
+    private val fallback = ConnectionScopeFallback()
     private var grid: DotScopeGrid? = null
-    /** Two fields, alternated per frame, so the render thread never reads one being written. */
-    private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
-    private var frameIndex = 0
     private var pixels = IntArray(0)
     private var lastFrame: Double? = null
     /** The trace's colour now, easing toward the status's ([ConnectionTraceTint]). */
@@ -191,22 +188,13 @@ internal class ConnectionScopeRenderer {
         if (next != grid) {
             grid = next
             pixels = IntArray(next.count)
-            fields = List(2) {
-                val bitmap = Bitmap.createBitmap(next.columns, next.rows, Bitmap.Config.ARGB_8888)
-                bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
-                    filterMode = BitmapShader.FILTER_MODE_NEAREST
-                }
-            }
-            frameIndex = 0
+            shader?.prepare(next)
         }
         return grid
     }
 
     fun draw(scope: DrawScope, monitor: ConnectionMonitor) {
         val grid = prepareGrid(scope) ?: return
-        if (fields.isEmpty()) return
-        val (bitmap, fieldShader) = fields[frameIndex]
-        frameIndex = (frameIndex + 1) % fields.size
 
         val now = monitor.now()
         val elapsed = min(0.1, now - (lastFrame ?: now))
@@ -225,19 +213,181 @@ internal class ConnectionScopeRenderer {
         }
 
         raster.render(monitor.health, grid, now, elapsed, isStill, highContrast, pixels)
-        bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
-        shader.setInputShader("field", fieldShader)
+        val currentTrace = trace!!
+        val backend = shader
+        if (backend != null) {
+            backend.draw(scope, grid, pixels, currentTrace, palette, isDark, highContrast)
+        } else {
+            fallback.draw(scope, grid, pixels, currentTrace, palette, isDark, highContrast)
+        }
+    }
+}
 
-        val (main, mainCore) = trace!!
-        shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
-        shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
-        shader.setFloatUniform("state", if (isDark) 1f else 0f, if (highContrast) 1.3f else 1f, FIELD_SCALE, 0f)
-        shader.setFloatUniform("window", windowInset, windowFade, windowInset, cornerRadius)
-        shader.setFloatUniform("mainTint", main.r, main.g, main.b, main.a)
-        shader.setFloatUniform("mainCore", mainCore.r, mainCore.g, mainCore.b, mainCore.a)
-        shader.setFloatUniform("alertTint", palette.alert.r, palette.alert.g, palette.alert.b, palette.alert.a)
-        shader.setFloatUniform("alertCore", palette.alertCore.r, palette.alertCore.g, palette.alertCore.b, palette.alertCore.a)
-        scope.drawRect(brush)
+private class ConnectionScopeFallback {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val points = arrayOfNulls<FloatArray>(BUCKETS)
+    private val counts = IntArray(BUCKETS)
+    private val rgb = IntArray(COLOR_LAYERS)
+    private val radii = FloatArray(RADIUS_LEVELS)
+
+    fun draw(
+        scope: DrawScope,
+        grid: DotScopeGrid,
+        pixels: IntArray,
+        trace: Pair<ScopeColor, ScopeColor>,
+        palette: ScopePalette,
+        isDark: Boolean,
+        highContrast: Boolean,
+    ) {
+        counts.fill(0)
+        val (mainTint, mainCore) = trace
+        val alertTint = palette.alert
+        val alertCore = palette.alertCore
+        for (qOwn in 0 until OWNS) {
+            val own = qOwn.toFloat() / (OWNS - 1)
+            for (qFresh in 0 until FRESHES) {
+                val fresh = qFresh.toFloat() / (FRESHES - 1)
+                for (qP in 0 until LEVELS) {
+                    val p = qP.toFloat() / (LEVELS - 1)
+                    val index = colorIndex(qOwn, qFresh, qP)
+                    val core = min(0.9f, p * p * 1.1f) * (0.3f + 0.7f * fresh)
+                    val mr = mainTint.r + (mainCore.r - mainTint.r) * core
+                    val mg = mainTint.g + (mainCore.g - mainTint.g) * core
+                    val mb = mainTint.b + (mainCore.b - mainTint.b) * core
+                    val ar = alertTint.r + (alertCore.r - alertTint.r) * core
+                    val ag = alertTint.g + (alertCore.g - alertTint.g) * core
+                    val ab = alertTint.b + (alertCore.b - alertTint.b) * core
+                    val r = (mr + (ar - mr) * own).coerceIn(0f, 1f)
+                    val g = (mg + (ag - mg) * own).coerceIn(0f, 1f)
+                    val b = (mb + (ab - mb) * own).coerceIn(0f, 1f)
+                    rgb[index] = android.graphics.Color.rgb(
+                        (r * 255f + 0.5f).toInt().coerceIn(0, 255),
+                        (g * 255f + 0.5f).toInt().coerceIn(0, 255),
+                        (b * 255f + 0.5f).toInt().coerceIn(0, 255),
+                    ) and 0x00FFFFFF
+                }
+            }
+        }
+        val pitch = grid.pitch
+        for (qFresh in 0 until FRESHES) {
+            val fresh = qFresh.toFloat() / (FRESHES - 1)
+            for (qP in 0 until LEVELS) {
+                val p = qP.toFloat() / (LEVELS - 1)
+                val shrink = 1f + ((0.82f + 0.18f * fresh) - 1f) * smoothstep(0.03f, 0.2f, p)
+                val rad = (0.25f + 0.17f * p.coerceAtLeast(1e-5f).pow(0.6f)) * shrink * pitch
+                val base = (qFresh * LEVELS + qP) * 2
+                radii[base] = rad * 2f
+                radii[base + 1] = (rad + 0.32f * pitch) * 2f
+            }
+        }
+        val stateY = if (highContrast) 1.3f else 1f
+        val a0Factor = if (isDark) 0.06f else 0.075f
+        val top = if (isDark) 0.96f else 1f
+        val exponentBase = if (isDark) 0.9f else 0.75f
+        val sx = grid.width
+        val sy = grid.height
+        val halfSx = sx * 0.5f
+        val halfSy = sy * 0.5f
+        val rr = min(ConnectionScopeRenderer.cornerRadius, min(sx, sy) * 0.5f)
+        val scale = grid.scale
+        val cols = grid.columns
+        val rows = grid.rows
+        for (row in 0 until rows) {
+            val cy = grid.originY + (row + 0.5f) * pitch
+            val pty = cy / scale
+            val yn = if (halfSy > 0f) abs(pty - halfSy) / halfSy else 0f
+            for (col in 0 until cols) {
+                val cx = grid.originX + (col + 0.5f) * pitch
+                val ptx = cx / scale
+                val qx = abs(ptx - halfSx) - (halfSx - rr)
+                val qy = abs(pty - halfSy) - (halfSy - rr)
+                val cornerDist = sqrt(max(qx, 0f) * max(qx, 0f) + max(qy, 0f) * max(qy, 0f))
+                val cap = rr - cornerDist - min(max(qx, qy), 0f)
+                val mask = smoothstep(2f, 6.5f, cap)
+                if (mask <= 0f) continue
+                val tWindow = ((min(ptx - ConnectionScopeRenderer.windowInset, (sx - ptx) - ConnectionScopeRenderer.windowInset)) / ConnectionScopeRenderer.windowFade).coerceIn(0f, 1f)
+                val win = tWindow * tWindow * (3f - 2f * tWindow)
+                if (win <= 0f) continue
+                val pixel = pixels[row * cols + col]
+                val fieldScale = ConnectionScopeRenderer.FIELD_SCALE
+                val ia = ((pixel ushr 16) and 0xFF) / 255f * fieldScale
+                val im = ((pixel ushr 8) and 0xFF) / 255f * fieldScale
+                val fresh = (pixel and 0xFF) / 255f
+                val tot = ia + im
+                val p = (1f - (1f - min(ia, 1f)) * (1f - min(im, 1f))).coerceIn(0f, 1f)
+                val own = if (tot > 0.02f) ia / tot else 0f
+                val a0 = a0Factor * (1f - 0.7f * smoothstep(0.35f, 0.95f, yn)) * stateY
+                val exponent = exponentBase * (1.4f + (1f - 1.4f) * fresh)
+                val baseAlpha = a0 + (top - a0) * p.coerceAtLeast(1e-5f).pow(exponent)
+                val alpha = (baseAlpha * mask * win).coerceIn(0f, 1f)
+                val qP = (p * (LEVELS - 1) + 0.5f).toInt().coerceIn(0, LEVELS - 1)
+                val qFresh = (fresh * (FRESHES - 1) + 0.5f).toInt().coerceIn(0, FRESHES - 1)
+                val qOwn = (own.coerceIn(0f, 1f) * (OWNS - 1) + 0.5f).toInt().coerceIn(0, OWNS - 1)
+                val colorIdx = colorIndex(qOwn, qFresh, qP)
+                val qA = (alpha * ALPHA_LEVELS + 0.5f).toInt().coerceIn(0, ALPHA_LEVELS)
+                if (qA > 0) add((colorIdx * 2) * ALPHA_BUCKETS + qA, cx, cy)
+                val haloAlpha = if (p > 0.04f) (0.22f * p * p * 0.35f * mask * win).coerceIn(0f, 1f) else 0f
+                if (haloAlpha > 0.002f) {
+                    val qHalo = (haloAlpha * ALPHA_LEVELS + 0.5f).toInt().coerceIn(0, ALPHA_LEVELS)
+                    if (qHalo > 0) add((colorIdx * 2 + 1) * ALPHA_BUCKETS + qHalo, cx, cy)
+                }
+            }
+        }
+        scope.drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            for (bucket in 0 until BUCKETS) {
+                val count = counts[bucket]
+                if (count <= 0) continue
+                val arr = points[bucket] ?: continue
+                val layer = bucket / ALPHA_BUCKETS
+                val qA = bucket - layer * ALPHA_BUCKETS
+                val colorIdx = layer shr 1
+                val haloLayer = layer and 1
+                val qP = colorIdx % LEVELS
+                val qFresh = (colorIdx / LEVELS) % FRESHES
+                paint.color = (rgb[colorIdx] and 0x00FFFFFF) or (((qA * 255 + 8) / ALPHA_LEVELS) shl 24)
+                paint.strokeWidth = radii[(qFresh * LEVELS + qP) * 2 + haloLayer]
+                native.drawPoints(arr, 0, count, paint)
+            }
+        }
+    }
+
+    private fun add(bucket: Int, x: Float, y: Float) {
+        var array = points[bucket]
+        var count = counts[bucket]
+        if (array == null) {
+            array = FloatArray(32)
+            points[bucket] = array
+        }
+        if (count + 2 > array.size) {
+            array = array.copyOf(array.size * 2)
+            points[bucket] = array
+        }
+        array[count] = x
+        array[count + 1] = y
+        counts[bucket] = count + 2
+    }
+
+    private fun colorIndex(qOwn: Int, qFresh: Int, qP: Int): Int =
+        (qOwn * FRESHES + qFresh) * LEVELS + qP
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private companion object {
+        const val OWNS = 4
+        const val FRESHES = 3
+        const val LEVELS = 6
+        const val COLOR_LAYERS = OWNS * FRESHES * LEVELS
+        const val ALPHA_LEVELS = 16
+        const val ALPHA_BUCKETS = ALPHA_LEVELS + 1
+        const val BUCKETS = COLOR_LAYERS * 2 * ALPHA_BUCKETS
+        const val RADIUS_LEVELS = FRESHES * LEVELS * 2
     }
 }
 

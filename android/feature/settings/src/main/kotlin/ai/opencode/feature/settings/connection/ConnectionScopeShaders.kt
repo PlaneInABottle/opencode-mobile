@@ -1,13 +1,22 @@
 package ai.opencode.feature.settings.connection
 
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+
 /**
  * The call scope's LEDs in a rounded box, with one trace colour (pearl on dark, ink on light) and
  * an alert colour for Offline. The CPU lights each dot ([ConnectionTraceRaster]); this draws them.
  *
  * Metal reads the field from a buffer; here it is a `columns × rows` bitmap sampled at cell
  * centres ([ConnectionScopeRenderer.FIELD_SCALE] packs light above 1 into a byte). Coordinates are
- * the draw's local pixels, as Metal's `position`. minSdk is 33, so `RuntimeShader` (API 33) is
- * always available.
+ * the draw's local pixels, as Metal's `position`. API 33+ uses `RuntimeShader`; older devices
+ * draw the same grid with Canvas primitives.
  *
  * Uniforms:
  * - `grid`: pitch (px), columns, rows, scale (px per dp)
@@ -82,4 +91,71 @@ half4 main(float2 position) {
   return half4(half3(col * alpha), half(alpha));
 }
 """
+}
+
+internal interface ConnectionScopeShader {
+    fun prepare(grid: DotScopeGrid)
+    fun draw(
+        scope: DrawScope,
+        grid: DotScopeGrid,
+        pixels: IntArray,
+        trace: Pair<ScopeColor, ScopeColor>,
+        palette: ScopePalette,
+        isDark: Boolean,
+        highContrast: Boolean,
+    )
+}
+
+internal fun newConnectionScopeShader(): ConnectionScopeShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { ConnectionScopeGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+@RequiresApi(33)
+private class ConnectionScopeGpu : ConnectionScopeShader {
+    private val shader = RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT)
+    private val brush = ShaderBrush(shader)
+    private var grid: DotScopeGrid? = null
+    private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
+    private var frameIndex = 0
+
+    override fun prepare(grid: DotScopeGrid) {
+        if (this.grid == grid && fields.isNotEmpty()) return
+        this.grid = grid
+        fields = List(2) {
+            val bitmap = Bitmap.createBitmap(grid.columns, grid.rows, Bitmap.Config.ARGB_8888)
+            bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                filterMode = BitmapShader.FILTER_MODE_NEAREST
+            }
+        }
+        frameIndex = 0
+    }
+
+    override fun draw(
+        scope: DrawScope,
+        grid: DotScopeGrid,
+        pixels: IntArray,
+        trace: Pair<ScopeColor, ScopeColor>,
+        palette: ScopePalette,
+        isDark: Boolean,
+        highContrast: Boolean,
+    ) {
+        if (fields.isEmpty()) return
+        val (bitmap, fieldShader) = fields[frameIndex]
+        frameIndex = (frameIndex + 1) % fields.size
+        bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
+        shader.setInputShader("field", fieldShader)
+        val (main, mainCore) = trace
+        shader.setFloatUniform("grid", grid.pitch, grid.columns.toFloat(), grid.rows.toFloat(), grid.scale)
+        shader.setFloatUniform("origin", grid.originX, grid.originY, grid.width, grid.height)
+        shader.setFloatUniform("state", if (isDark) 1f else 0f, if (highContrast) 1.3f else 1f, ConnectionScopeRenderer.FIELD_SCALE, 0f)
+        shader.setFloatUniform("window", ConnectionScopeRenderer.windowInset, ConnectionScopeRenderer.windowFade, ConnectionScopeRenderer.windowInset, ConnectionScopeRenderer.cornerRadius)
+        shader.setFloatUniform("mainTint", main.r, main.g, main.b, main.a)
+        shader.setFloatUniform("mainCore", mainCore.r, mainCore.g, mainCore.b, mainCore.a)
+        shader.setFloatUniform("alertTint", palette.alert.r, palette.alert.g, palette.alert.b, palette.alert.a)
+        shader.setFloatUniform("alertCore", palette.alertCore.r, palette.alertCore.g, palette.alertCore.b, palette.alertCore.a)
+        scope.drawRect(brush)
+    }
 }

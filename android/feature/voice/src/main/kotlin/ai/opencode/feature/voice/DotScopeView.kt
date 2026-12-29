@@ -8,12 +8,17 @@ import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
-import androidx.core.graphics.createBitmap
-import android.graphics.BitmapShader
 import android.graphics.ColorSpace
-import android.graphics.RuntimeShader
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.util.Half
+import androidx.core.graphics.createBitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -24,7 +29,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -41,7 +48,9 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Session sets it while the session is covered (a browser page, Catch Up), so every scope
@@ -72,8 +81,8 @@ sealed interface DotScopeMode {
  * follow the dictation level. Under Reduce Motion it is the quiet state, still; in the
  * background it stops drawing.
  *
- * Android: an AGSL [RuntimeShader] ([DotScopeShaders]) drawn by a Compose [Canvas]; a
- * `withFrameNanos` loop advances the plain-object [DotScopeRenderer] (never reducer actions) only
+ * Android: an AGSL shader ([DotScopeShaders]) on API 33+ or Canvas dots, drawn by a Compose
+ * [Canvas]; a `withFrameNanos` loop advances the plain-object [DotScopeRenderer] (never reducer actions) only
  * while the scope is visible: not [LocalDotScopeCovered], and the lifecycle resumed. A paused scope
  * keeps its last frame and resumes with a reset clock, so it never fast-forwards. Under Reduce
  * Motion it draws one still frame whenever its inputs change. After [DotScopeRenderer.QUIET_AFTER]
@@ -128,8 +137,7 @@ fun DotScopeView(
             .clearAndSetSemantics {},
     ) {
         @Suppress("UNUSED_EXPRESSION") frame
-        val brush = scope.brush ?: return@Canvas
-        drawRect(brush)
+        scope.draw(this)
     }
 }
 
@@ -187,16 +195,27 @@ class DotScopeRenderer private constructor() {
     var isQuiet = false
         private set
 
-    private val shader = RuntimeShader(DotScopeShaders.dotScopeFragment)
+    private val shader: DotScopeShader? = newDotScopeShader()
+    private val fallback = DotScopeFallback()
     private var grid: DotScopeGrid? = null
     private var field = FloatArray(0)
     private var bitmap: Bitmap? = null
     private var publishedBitmap: Bitmap? = null
     private var pixels: ByteBuffer? = null
+    private var fallbackFrame: DotScopeFallbackFrame? = null
+    private var hasFrame = false
 
-    /** The shader brush once a frame has been drawn into it. */
-    var brush: ShaderBrush? = null
-        private set
+    /** Draws the last rendered frame: the shader on API 33+, Canvas dots on older devices. */
+    fun draw(scope: DrawScope) {
+        if (!hasFrame) return
+        val backend = shader
+        if (backend != null) {
+            scope.drawRect(backend.brush())
+        } else {
+            val frame = fallbackFrame ?: return
+            fallback.draw(scope, frame)
+        }
+    }
 
     /** After a pause the scope resumes where it was instead of fast-forwarding. */
     fun resetClock() {
@@ -209,9 +228,12 @@ class DotScopeRenderer private constructor() {
         if (next != grid) {
             grid = next
             field = FloatArray(max(1, next.count) * 4)
-            val texture = createBitmap(next.columns, next.rows, Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
-            bitmap = texture
-            pixels = ByteBuffer.allocateDirect(next.columns * next.rows * 8).order(ByteOrder.nativeOrder())
+            publishedBitmap = null
+            if (shader != null) {
+                val texture = createBitmap(next.columns, next.rows, Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
+                bitmap = texture
+                pixels = ByteBuffer.allocateDirect(next.columns * next.rows * 8).order(ByteOrder.nativeOrder())
+            }
         }
         return grid
     }
@@ -243,7 +265,7 @@ class DotScopeRenderer private constructor() {
                         simulatedGeneration = generation
                     }
                     simulate(grid, nowSeconds, mode, isStill, snapshot)
-                    pack(grid)
+                    if (shader != null) pack(grid)
                     FrameState(simulation.live, simulation.glow, simulation.breath, insets)
                 }
             }
@@ -251,15 +273,35 @@ class DotScopeRenderer private constructor() {
             // withContext. A handoff/reset also rejects an old surface's completed frame.
             if (generation != clockGeneration) return@withLock false
             PerfTrace.section("dot_scope_publish") {
-                pixels?.let { bitmap?.copyPixelsFromBuffer(it) }
-                if (bitmap !== publishedBitmap) {
-                    val input = BitmapShader(checkNotNull(bitmap), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                        .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
-                    shader.setInputBuffer("field", input)
-                    publishedBitmap = bitmap
+                val backend = shader
+                if (backend != null) {
+                    pixels?.let { bitmap?.copyPixelsFromBuffer(it) }
+                    if (bitmap !== publishedBitmap) {
+                        backend.setInputBuffer(checkNotNull(bitmap))
+                        publishedBitmap = bitmap
+                    }
+                    setUniforms(backend, grid, mode, isDark, state)
+                } else {
+                    val dictation = mode is DotScopeMode.Dictation
+                    val eased = when (mode) {
+                        is DotScopeMode.Preview -> null
+                        is DotScopeMode.Dictation -> state.insets ?: ScopeVector2(mode.leadingInset, mode.trailingInset)
+                    }
+                    fallbackFrame = DotScopeFallbackFrame(
+                        grid = grid,
+                        field = field.copyOf(),
+                        isDark = isDark,
+                        dictation = dictation,
+                        windowLeft = if (dictation) eased!!.x else DotScopeSimulation.windowInset,
+                        windowRight = if (dictation) eased!!.y else 0f,
+                        windowFade = if (dictation) 24f else DotScopeSimulation.windowFade,
+                        live = state.live,
+                        glowX = state.glow.x,
+                        glowY = state.glow.y,
+                        breath = state.breath,
+                    )
                 }
-                setUniforms(grid, mode, isDark, state)
-                if (brush == null) brush = ShaderBrush(shader)
+                hasFrame = true
             }
             true
         }
@@ -328,7 +370,7 @@ class DotScopeRenderer private constructor() {
         buffer.rewind()
     }
 
-    private fun setUniforms(grid: DotScopeGrid, mode: DotScopeMode, isDark: Boolean, state: FrameState) {
+    private fun setUniforms(shader: DotScopeShader, grid: DotScopeGrid, mode: DotScopeMode, isDark: Boolean, state: FrameState) {
         val palette = DotScopePalette.pearlPalette(isDark)
         val isDictation: Boolean
         val window: FloatArray
@@ -368,7 +410,7 @@ class DotScopeRenderer private constructor() {
         fun prepare() {
             if (prepared) return
             prepared = true
-            Thread { runCatching { RuntimeShader(DotScopeShaders.dotScopeFragment) } }.start()
+            warmDotScopeShader()
         }
 
         @Volatile
@@ -404,5 +446,340 @@ class DotScopeRenderer private constructor() {
             }
             return turn(0.2, 2.3, 0.7) to turn(2.9, 3.0, 2.1)
         }
+    }
+}
+
+private data class DotScopeFallbackFrame(
+    val grid: DotScopeGrid,
+    val field: FloatArray,
+    val isDark: Boolean,
+    val dictation: Boolean,
+    val windowLeft: Float,
+    val windowRight: Float,
+    val windowFade: Float,
+    val live: Float,
+    val glowX: Float,
+    val glowY: Float,
+    val breath: Float,
+)
+
+private class DotScopeFallback {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    }
+    private val glowPath = Path()
+    private val points = arrayOfNulls<FloatArray>(BUCKETS)
+    private val counts = IntArray(BUCKETS)
+    private val used = IntArray(BUCKETS)
+    private var usedCount = 0
+    private val rgb = IntArray(COLOR_LAYERS)
+    private val radii = FloatArray(GEOMS * LAYERS)
+
+    fun draw(scope: DrawScope, frame: DotScopeFallbackFrame) {
+        begin()
+        val grid = frame.grid
+        val field = frame.field
+        val palette = DotScopePalette.pearlPalette(frame.isDark)
+        val you = palette.you
+        val youCore = palette.youCore
+        val agent = if (frame.dictation) palette.you else palette.agent
+        val agentCore = if (frame.dictation) palette.youCore else palette.agentCore
+        val pitch = grid.pitch
+        val scale = grid.scale
+        val width = grid.width
+        val height = grid.height
+        val r = height * 0.5f
+        if (width <= 0f || height <= 0f || pitch <= 0f || scale <= 0f) return
+        val glowYou: FloatArray
+        val glowAgent: FloatArray
+        if (frame.isDark) {
+            glowYou = saturate3(mix3(you, youCore, 0.5f), 1.5f)
+            glowAgent = saturate3(mix3(agent, agentCore, 0.5f), 1.5f)
+        } else {
+            glowYou = lighten(saturate3(you, 1.95f), 0.15f)
+            glowAgent = lighten(saturate3(agent, 1.95f), 0.15f)
+        }
+        val glowRest = 0.05f * (0.6f + 0.4f * frame.breath) * frame.live
+        val glowPeak = (if (frame.isDark) 0.3f else 0.19f) * 0.55f
+        for (qP in 0 until LEVELS) {
+            val p = qP.toFloat() / (LEVELS - 1)
+            val coreP = p * p * 1.1f
+            for (qFresh in 0 until FRESHES) {
+                val fresh = qFresh.toFloat() / (FRESHES - 1)
+                val core = coreP.coerceAtMost(0.9f) * (0.3f + 0.7f * fresh)
+                val cyR = you[0] + (youCore[0] - you[0]) * core
+                val cyG = you[1] + (youCore[1] - you[1]) * core
+                val cyB = you[2] + (youCore[2] - you[2]) * core
+                val caR = agent[0] + (agentCore[0] - agent[0]) * core
+                val caG = agent[1] + (agentCore[1] - agent[1]) * core
+                val caB = agent[2] + (agentCore[2] - agent[2]) * core
+                for (qBlur in 0 until BLURS) {
+                    val blur = if (qBlur == 0) 0.25f else 0.75f
+                    val geom = geomIndex(qP, qFresh, qBlur)
+                    val shrink = 1f + ((0.82f + 0.18f * fresh) - 1f) * smoothstep(0.03f, 0.2f, p)
+                    val rad = (0.25f + 0.17f * p.coerceAtLeast(1e-5f).pow(0.6f)) * shrink * pitch * (1f + 0.35f * blur)
+                    radii[geom * LAYERS] = rad * 2f
+                    radii[geom * LAYERS + 1] = (rad + 0.32f * pitch) * 2f
+                    for (qOwn in 0 until OWNS) {
+                        val own = qOwn.toFloat() / (OWNS - 1)
+                        val mr = caR + (cyR - caR) * own + (cyR - caR) * (own - 0.5f) * 0.4f
+                        val mg = caG + (cyG - caG) * own + (cyG - caG) * (own - 0.5f) * 0.4f
+                        val mb = caB + (cyB - caB) * own + (cyB - caB) * (own - 0.5f) * 0.4f
+                        rgb[geom * OWNS + qOwn] = android.graphics.Color.rgb(
+                            (mr.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+                            (mg.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+                            (mb.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255),
+                        ) and 0x00FFFFFF
+                    }
+                }
+            }
+        }
+        val leftInset = frame.windowLeft
+        val rightInset = if (frame.windowRight > 0f) frame.windowRight else frame.windowLeft
+        val leftFade = max(frame.windowFade, 1f)
+        val rightFade = max(frame.windowFade, 1f)
+        val top = if (frame.isDark) 0.96f else 1f
+        val a0Factor = if (frame.isDark) 0.06f else 0.075f
+        val exponentBase = if (frame.isDark) 0.9f else 0.75f
+        val shapeRadius = height * 0.5f
+        val cols = grid.columns
+        val rows = grid.rows
+        for (row in 0 until rows) {
+            val cy = grid.originY + (row + 0.5f) * pitch
+            val ptY = cy / scale
+            val dy = ptY - r
+            val yn = abs(dy) / r
+            for (col in 0 until cols) {
+                val cx = grid.originX + (col + 0.5f) * pitch
+                val ptX = cx / scale
+                val capEnd = max(abs(ptX - width * 0.5f) - (width * 0.5f - shapeRadius), 0f)
+                val cap = shapeRadius - sqrt(capEnd * capEnd + dy * dy)
+                val mask = smoothstep(2f, 6.5f, cap)
+                if (mask <= 0f) continue
+                val tL = ((ptX - leftInset) / leftFade).coerceIn(0f, 1f)
+                val tR = (((width - ptX) - rightInset) / rightFade).coerceIn(0f, 1f)
+                val tWindow = min(tL, tR)
+                val win = tWindow * tWindow * (3f - 2f * tWindow)
+                if (win <= 0f) continue
+                val base = (row * cols + col) * 4
+                val iu = field[base]
+                val ia = field[base + 1]
+                val fresh = field[base + 2].coerceIn(0f, 1f)
+                val tot = iu + ia
+                val p = (1f - (1f - min(iu, 1f)) * (1f - min(ia, 1f))).coerceIn(0f, 1f)
+                val ratio = iu / max(tot, 1e-4f)
+                val side = 1f - smoothstep(0.42f, 0.58f, ptX / width)
+                val ownValue = side + (ratio - side) * smoothstep(0.02f, 0.12f, tot)
+                val a0 = a0Factor * (1f - 0.7f * smoothstep(0.35f, 0.95f, yn)) * (0.5f + 0.5f * frame.live)
+                val exponent = exponentBase * (1.4f - 0.4f * fresh)
+                val alphaBase = a0 + (top - a0) * p.coerceAtLeast(1e-5f).pow(exponent)
+                val alpha = (alphaBase * mask * win).coerceIn(0f, 1f)
+                val blur = 1f - win
+                val qP = (p * (LEVELS - 1) + 0.5f).toInt().coerceIn(0, LEVELS - 1)
+                val qFresh = (fresh * (FRESHES - 1) + 0.5f).toInt().coerceIn(0, FRESHES - 1)
+                val qBlur = if (blur > 0.5f) 1 else 0
+                val qOwn = (ownValue.coerceIn(0f, 1f) * (OWNS - 1) + 0.5f).toInt().coerceIn(0, OWNS - 1)
+                val colorIdx = geomIndex(qP, qFresh, qBlur) * OWNS + qOwn
+                val qA = (alpha * ALPHA_LEVELS + 0.5f).toInt().coerceIn(0, ALPHA_LEVELS)
+                if (qA > 0) add(((colorIdx * LAYERS) * ALPHA_BUCKETS) + qA, cx, cy)
+                val halo = if (p > 0.05f) 0.22f * p * p * 0.35f * mask * win else 0f
+                val qHalo = (halo * ALPHA_LEVELS + 0.5f).toInt().coerceIn(0, ALPHA_LEVELS)
+                if (qHalo > 0) add(((colorIdx * LAYERS + 1) * ALPHA_BUCKETS) + qHalo, cx, cy)
+            }
+        }
+        scope.drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            drawGlow(native, grid, frame, glowYou, glowAgent, frame.glowX + glowRest, frame.glowY + glowRest, glowPeak)
+            for (pass in 0..1) {
+                for (i in 0 until usedCount) {
+                    val bucket = used[i]
+                    val layerIdx = bucket / ALPHA_BUCKETS
+                    val haloLayer = layerIdx and 1
+                    if ((pass == 0 && haloLayer == 0) || (pass == 1 && haloLayer == 1)) continue
+                    val count = counts[bucket]
+                    if (count <= 0) continue
+                    val arr = points[bucket] ?: continue
+                    val qA = bucket - layerIdx * ALPHA_BUCKETS
+                    val colorIdx = layerIdx shr 1
+                    val geom = colorIdx / OWNS
+                    paint.color = (rgb[colorIdx] and 0x00FFFFFF) or (((qA * 255 + ALPHA_LEVELS / 2) / ALPHA_LEVELS) shl 24)
+                    paint.strokeWidth = radii[geom * LAYERS + haloLayer]
+                    native.drawPoints(arr, 0, count, paint)
+                }
+            }
+        }
+    }
+
+    private fun drawGlow(
+        native: android.graphics.Canvas,
+        grid: DotScopeGrid,
+        frame: DotScopeFallbackFrame,
+        you: FloatArray,
+        agent: FloatArray,
+        gUser: Float,
+        gAgent: Float,
+        peak: Float,
+    ) {
+        val width = grid.width
+        val height = grid.height
+        val scale = grid.scale
+        if (width <= 0f || height <= 0f || scale <= 0f || peak <= 0f) return
+        val gu = max(0f, gUser)
+        val ga = max(0f, gAgent)
+        val alphaU = min(1f, gu) * peak
+        val alphaA = min(1f, ga) * peak
+        if (alphaU <= 1f / 255f && alphaA <= 1f / 255f) return
+        val wPx = width * scale
+        val hPx = height * scale
+        val rDp = height * 0.5f
+        val cy = hPx * 0.5f
+        val centre = 28f * scale
+        val sxU = (34f + 36f * gu) * scale
+        val sxA = (34f + 36f * ga) * scale
+        val syBase = 0.42f * rDp * scale
+        val syU = syBase * (0.85f + 0.15f * gu)
+        val syA = syBase * (0.85f + 0.15f * ga)
+        val radiusPx = min(rDp, width * 0.5f) * scale
+        glowPath.reset()
+        glowPath.addRoundRect(RectF(0f, 0f, wPx, hPx), radiusPx, radiusPx, Path.Direction.CW)
+        val saved = native.save()
+        native.clipPath(glowPath)
+        val layer = native.saveLayer(0f, 0f, wPx, hPx, null)
+        drawLobe(native, centre, cy, sxU, syU, alphaU, you)
+        drawLobe(native, wPx - centre, cy, sxA, syA, alphaA, agent)
+        val fade = max(frame.windowFade, 1f)
+        val rightInset = if (frame.windowRight > 0f) frame.windowRight else frame.windowLeft
+        applyMask(native, width, wPx, hPx, true, frame.windowLeft, fade)
+        applyMask(native, width, wPx, hPx, false, rightInset, fade)
+        native.restoreToCount(layer)
+        native.restoreToCount(saved)
+    }
+
+    private fun drawLobe(
+        native: android.graphics.Canvas,
+        cx: Float,
+        cy: Float,
+        sx: Float,
+        sy: Float,
+        alpha: Float,
+        color: FloatArray,
+    ) {
+        if (sx <= 0f || sy <= 0f || alpha <= 0.0005f) return
+        val radius = 3.2f * sx
+        val stops = floatArrayOf(0f, 0.3125f, 0.625f, 0.9375f, 1f)
+        val falloff = floatArrayOf(1f, 0.6065f, 0.1353f, 0.0111f, 0f)
+        val colors = IntArray(5) { i -> argb(alpha * falloff[i], color[0], color[1], color[2]) }
+        glowPaint.shader = RadialGradient(0f, 0f, radius, colors, stops, Shader.TileMode.CLAMP)
+        glowPaint.alpha = 255
+        val saved = native.save()
+        native.translate(cx, cy)
+        native.scale(1f, sy / sx)
+        native.drawCircle(0f, 0f, radius, glowPaint)
+        native.restoreToCount(saved)
+        glowPaint.shader = null
+    }
+
+    private fun applyMask(
+        native: android.graphics.Canvas,
+        widthDp: Float,
+        wPx: Float,
+        hPx: Float,
+        fromLeft: Boolean,
+        inset: Float,
+        fade: Float,
+    ) {
+        if (widthDp <= 0f || wPx <= 0f) return
+        fun alphaAt(xPt: Float): Float {
+            val t = ((if (fromLeft) xPt - inset else (widthDp - xPt) - inset) / fade).coerceIn(0f, 1f)
+            return t * t * (3f - 2f * t)
+        }
+        val candidates = floatArrayOf(
+            0f,
+            if (fromLeft) inset else widthDp - inset,
+            if (fromLeft) inset + fade * 0.5f else widthDp - inset - fade * 0.5f,
+            if (fromLeft) inset + fade else widthDp - inset - fade,
+            widthDp,
+        )
+        val xs = candidates.map { it.coerceIn(0f, widthDp) }.distinct().sorted()
+        if (xs.size < 2) return
+        val positions = FloatArray(xs.size) { i -> xs[i] / widthDp }
+        val colors = IntArray(xs.size) { i -> argb(alphaAt(xs[i]), 1f, 1f, 1f) }
+        maskPaint.shader = LinearGradient(0f, 0f, wPx, 0f, colors, positions, Shader.TileMode.CLAMP)
+        maskPaint.alpha = 255
+        native.drawRect(0f, 0f, wPx, hPx, maskPaint)
+        maskPaint.shader = null
+    }
+
+    private fun mix3(a: FloatArray, b: FloatArray, t: Float): FloatArray =
+        FloatArray(3) { i -> a[i] + (b[i] - a[i]) * t }
+
+    private fun saturate3(c: FloatArray, k: Float): FloatArray {
+        val l = c[0] * 0.299f + c[1] * 0.587f + c[2] * 0.114f
+        return FloatArray(3) { i -> (l + (c[i] - l) * k).coerceIn(0f, 1f) }
+    }
+
+    private fun lighten(c: FloatArray, t: Float): FloatArray =
+        FloatArray(3) { i -> c[i] + (1f - c[i]) * t }
+
+    private fun argb(alpha: Float, r: Float, g: Float, b: Float): Int {
+        val a = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val rr = (r.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val gg = (g.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val bb = (b.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        return android.graphics.Color.argb(a, rr, gg, bb)
+    }
+
+    private fun begin() {
+        for (i in 0 until usedCount) counts[used[i]] = 0
+        usedCount = 0
+    }
+
+    private fun add(bucket: Int, x: Float, y: Float) {
+        var array = points[bucket]
+        var count = counts[bucket]
+        if (count == 0) {
+            used[usedCount++] = bucket
+            if (array == null) {
+                array = FloatArray(32)
+                points[bucket] = array
+            }
+        }
+        if (array == null) {
+            array = FloatArray(32)
+            points[bucket] = array
+        }
+        if (count + 2 > array.size) {
+            array = array.copyOf(array.size * 2)
+            points[bucket] = array
+        }
+        array[count] = x
+        array[count + 1] = y
+        counts[bucket] = count + 2
+    }
+
+    private fun geomIndex(qP: Int, qFresh: Int, qBlur: Int): Int = (qP * FRESHES + qFresh) * BLURS + qBlur
+
+    private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+        val t = ((x - edge0) / (edge1 - edge0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    private companion object {
+        const val LEVELS = 8
+        const val FRESHES = 3
+        const val BLURS = 2
+        const val GEOMS = LEVELS * FRESHES * BLURS
+        const val OWNS = 8
+        const val COLOR_LAYERS = GEOMS * OWNS
+        const val LAYERS = 2
+        const val ALPHA_LEVELS = 12
+        const val ALPHA_BUCKETS = ALPHA_LEVELS + 1
+        const val BUCKETS = COLOR_LAYERS * LAYERS * ALPHA_BUCKETS
     }
 }

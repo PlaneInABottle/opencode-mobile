@@ -88,6 +88,9 @@ class DictationClient(
 ) {
     companion object Key : DependencyKey<DictationClient> {
         override val liveValue: DictationClient by lazy {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return@lazy DictationClient(start = { _ -> throw DictationError.AndroidVersionUnsupported() })
+            }
             val context = dependency(AppContext)
             val audio = dependency(DictationAudio)
             val permission = dependency(DictationPermissionClient)
@@ -213,6 +216,7 @@ sealed class DictationError(val errorDescription: String) : Exception(errorDescr
     class MicrophoneDenied : DictationError(localized(R.string.composer_dictation_microphone_denied))
     class LocaleUnsupported : DictationError(localized(R.string.composer_dictation_locale_unsupported))
     class AudioFormatUnavailable : DictationError(localized(R.string.composer_dictation_audio_unavailable))
+    class AndroidVersionUnsupported : DictationError(localized(R.string.composer_dictation_audio_unavailable))
 
     /** The recognizer failed. */
     class Recognizer(val code: Int) : DictationError(localized(R.string.composer_dictation_recognizer_failed, code))
@@ -250,7 +254,7 @@ class DictationEngine(
 ) {
     companion object {
         fun live(context: Context, audio: DictationAudio, permission: DictationPermissionClient): DictationEngine {
-            val speech = SpeechSetup(context.applicationContext)
+            val speech = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SpeechSetup(context.applicationContext) else null
             return DictationEngine(
                 isPermissionGranted = {
                     context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -265,7 +269,10 @@ class DictationEngine(
                 sessionOwner = { AudioSessionGeneration.value },
                 startCapture = { input, onEvent -> LiveCapture.start(context, audio, input, onEvent) },
                 releaseSession = { end, owner -> audio.release(end, owner) },
-                loadModel = { install -> speech.loadedModel(install).model() },
+                loadModel = { install ->
+                    val setup = speech ?: throw DictationError.AndroidVersionUnsupported()
+                    setup.loadedModel(install)
+                },
             )
         }
     }
@@ -476,7 +483,13 @@ private class SpeechSetup(private val context: Context) {
      * [install], an on-device language that isn't installed fails the load
      * with [DictationModelNotInstalled] and nothing is resolved yet.
      */
-    suspend fun loadedModel(install: Boolean): LoadedSpeech {
+    suspend fun loadedModel(install: Boolean): DictationModel {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return loadedModelApi33(install)
+        throw DictationError.AndroidVersionUnsupported()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private suspend fun loadedModelApi33(install: Boolean): DictationModel {
         val (language, onDevice, isInstallFallback) = setup(install)
         return withContext(Dispatchers.Main) {
             val recognizer = if (onDevice) {
@@ -484,7 +497,7 @@ private class SpeechSetup(private val context: Context) {
             } else {
                 SpeechRecognizer.createSpeechRecognizer(context)
             }
-            LoadedSpeech(recognizer, language, onDevice, isInstallFallback)
+            LoadedSpeech(recognizer, language, onDevice, isInstallFallback).model()
         }
     }
 
@@ -492,6 +505,7 @@ private class SpeechSetup(private val context: Context) {
      * One shared resolution and install: every load joins the one under way. A
      * failure isn't kept, so a later attempt retries.
      */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private suspend fun setup(install: Boolean): Language = mutex.withLock {
         resolved?.let { return it }
         val onDevice = withContext(Dispatchers.Main) { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
@@ -518,6 +532,7 @@ private class SpeechSetup(private val context: Context) {
     }
 
     /** What the recognizer supports, or nil when it can't say (dictation then tries the current language). */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private suspend fun support(onDevice: Boolean): RecognitionSupport? = withContext(Dispatchers.Main) {
         val recognizer = if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
         try {
@@ -542,6 +557,7 @@ private class SpeechSetup(private val context: Context) {
     }
 
     /** Downloads the on-device model for [language]: true installed, null scheduled, false when it won't be there. */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private suspend fun install(language: String): Boolean? = withContext(Dispatchers.Main) {
         val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
@@ -564,6 +580,7 @@ private class SpeechSetup(private val context: Context) {
      * request and this polling by [INSTALL_WAIT]. False if no longer pending (declined or failed)
      * after [INSTALL_GRACE].
      */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     private suspend fun awaitInstalled(language: String): Boolean {
         val started = SystemClock.uptimeMillis()
         while (true) {
@@ -618,6 +635,7 @@ internal suspend fun awaitModelDownload(trigger: (ModelDownloadListener) -> Unit
 }
 
 /** A recognizer ready for one recording. Touched only on the main thread. */
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private class LoadedSpeech(
     private val recognizer: SpeechRecognizer,
     private val language: String,

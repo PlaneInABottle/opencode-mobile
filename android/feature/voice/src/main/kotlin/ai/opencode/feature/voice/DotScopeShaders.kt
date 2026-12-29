@@ -1,5 +1,13 @@
 package ai.opencode.feature.voice
 
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.ShaderBrush
+
 /**
  * Port of `DotScopeShaders.metal`'s `dotScopeFragment` as an AGSL `RuntimeShader`.
  *
@@ -159,4 +167,49 @@ half4 main(float2 position) {
   return half4(float4(col * alpha, alpha) + glowColor * (1.0 - alpha));   // crisp dots over the glow
 }
 """
+}
+
+internal interface DotScopeShader {
+    fun setInputBuffer(bitmap: Bitmap)
+    fun setFloatUniform(name: String, a: Float, b: Float, c: Float, d: Float)
+    fun setFloatUniform(name: String, values: FloatArray)
+    fun brush(): ShaderBrush
+}
+
+internal fun newDotScopeShader(): DotScopeShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { DotScopeGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+internal fun warmDotScopeShader() {
+    if (Build.VERSION.SDK_INT >= 33) {
+        try { DotScopeGpu.warm() } catch (_: Throwable) {}
+    }
+}
+
+@RequiresApi(33)
+private class DotScopeGpu : DotScopeShader {
+    private val shader = RuntimeShader(DotScopeShaders.dotScopeFragment)
+    private var cachedBrush: ShaderBrush? = null
+
+    override fun setInputBuffer(bitmap: Bitmap) {
+        val input = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
+        shader.setInputBuffer("field", input)
+    }
+
+    override fun setFloatUniform(name: String, a: Float, b: Float, c: Float, d: Float) =
+        shader.setFloatUniform(name, a, b, c, d)
+
+    override fun setFloatUniform(name: String, values: FloatArray) = shader.setFloatUniform(name, values)
+
+    override fun brush(): ShaderBrush = cachedBrush ?: ShaderBrush(shader).also { cachedBrush = it }
+
+    companion object {
+        fun warm() {
+            Thread { runCatching { RuntimeShader(DotScopeShaders.dotScopeFragment) } }.start()
+        }
+    }
 }

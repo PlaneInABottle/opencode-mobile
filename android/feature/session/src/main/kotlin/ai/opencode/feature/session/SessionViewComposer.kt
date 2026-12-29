@@ -66,6 +66,7 @@ import ai.opencode.server.model.OpenCodeQueuedInput
 import ai.opencode.server.model.OpenCodeTranscriptItem
 import ai.opencode.server.model.PastedText
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Process
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
@@ -768,6 +769,9 @@ internal class SessionComposerEnv(
     /** iOS `hasCall`: the screen's own call or its root's. */
     val hasCall: Boolean get() = s.hasCall || callStore != null
 
+    /** Dictation needs Android 13's on-device speech APIs; [showsMic] is only the setting. */
+    val canDictate: Boolean get() = showsMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
     val messageFieldFocused: Boolean get() = host.messageFieldFocused
 
     /** iOS `settledRecording`. */
@@ -827,8 +831,8 @@ internal class SessionComposerEnv(
                 keepsSendVisible = attachmentMenu != null,
                 isInCall = attachmentMenu != null && callOwnsAudio,
             )
-            // Dictation is off, or a floating call holds the mic: the composer offers only typing.
-            val holdsMic = !showsMic || callOwnsAudio || callLanding
+            // Dictation is off or unavailable, or a floating call holds the mic: the composer offers only typing.
+            val holdsMic = !canDictate || callOwnsAudio || callLanding
             if (holdsMic && (controls.trailing == ComposerTrailingControl.Mic || controls.secondaryMic != ComposerControls.MicPlacement.none)) {
                 val trailing = if (controls.trailing == ComposerTrailingControl.Mic) ComposerTrailingControl.Send(enabled = false) else controls.trailing
                 controls = controls.copy(trailing = trailing, secondaryMic = ComposerControls.MicPlacement.none)

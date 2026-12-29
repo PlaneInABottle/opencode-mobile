@@ -5,8 +5,11 @@ import ai.opencode.core.dependencies.DependencyKey
 import ai.opencode.core.dependencies.dependency
 import android.app.LocaleConfig
 import android.app.LocaleManager
+import android.content.Context
 import android.icu.util.ULocale
+import android.os.Build
 import android.os.LocaleList
+import androidx.annotation.RequiresApi
 import java.text.Normalizer
 import java.util.Locale
 
@@ -23,38 +26,64 @@ class AppLanguageClient(
     val systemLocales: () -> List<Locale> = { listOf(Locale.ENGLISH) },
     /** Null follows the system again. Android recreates the activity when the language changes. */
     val set: (Locale?) -> Unit = {},
+    /** Whether Android has per-app language settings (API 33+). */
+    val isSupported: () -> Boolean = { true },
 ) {
     companion object Key : DependencyKey<AppLanguageClient> {
         override val liveValue: AppLanguageClient by lazy {
             val context = dependency(AppContext)
-            val manager = context.getSystemService(LocaleManager::class.java)
-            AppLanguageClient(
-                supported = {
-                    val locales = LocaleConfig(context).supportedLocales
-                    val list = mutableListOf<Locale>()
-                    if (locales != null) {
-                        for (index in 0 until locales.size()) list.add(locales.get(index))
-                    }
-                    list
-                },
-                current = {
-                    val locales = manager.applicationLocales
-                    if (locales.isEmpty) null else locales.get(0)
-                },
-                systemLocales = {
-                    val locales = manager.systemLocales
-                    val list = mutableListOf<Locale>()
-                    for (index in 0 until locales.size()) list.add(locales.get(index))
-                    if (list.isEmpty()) list.add(Locale.getDefault())
-                    list
-                },
-                set = { locale ->
-                    manager.applicationLocales = if (locale == null) LocaleList.getEmptyLocaleList() else LocaleList(locale)
-                },
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                api33LanguageClient(context)
+            } else {
+                AppLanguageClient(
+                    supported = { emptyList() },
+                    current = { null },
+                    systemLocales = { configurationLocales(context) },
+                    set = {},
+                    isSupported = { false },
+                )
+            }
         }
         override val testValue: AppLanguageClient = AppLanguageClient()
     }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun api33LanguageClient(context: Context): AppLanguageClient {
+    val manager = context.getSystemService(LocaleManager::class.java)
+    return AppLanguageClient(
+        supported = {
+            val locales = LocaleConfig(context).supportedLocales
+            val list = mutableListOf<Locale>()
+            if (locales != null) {
+                for (index in 0 until locales.size()) list.add(locales.get(index))
+            }
+            list
+        },
+        current = {
+            val locales = manager.applicationLocales
+            if (locales.isEmpty) null else locales.get(0)
+        },
+        systemLocales = {
+            val locales = manager.systemLocales
+            val list = mutableListOf<Locale>()
+            for (index in 0 until locales.size()) list.add(locales.get(index))
+            if (list.isEmpty()) list.add(Locale.getDefault())
+            list
+        },
+        set = { locale ->
+            manager.applicationLocales = if (locale == null) LocaleList.getEmptyLocaleList() else LocaleList(locale)
+        },
+        isSupported = { true },
+    )
+}
+
+private fun configurationLocales(context: Context): List<Locale> {
+    val locales = context.resources.configuration.locales
+    val list = mutableListOf<Locale>()
+    for (index in 0 until locales.size()) list.add(locales.get(index))
+    if (list.isEmpty()) list.add(Locale.getDefault())
+    return list
 }
 
 /** The language's name in itself (“Deutsch”, “日本語”, “简体中文”). */

@@ -1,7 +1,10 @@
 package ai.opencode.feature.session.agentactivity
 
+import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
 
 /**
  * Single-pass analytical fragment shader for [AgentActivityOrb] (the activity glyph and the shell
@@ -14,7 +17,7 @@ import android.graphics.RuntimeShader
  * cells in the same row-major order and skips any farther than a pitch, which composites the same
  * cells in the same order.
  *
- * minSdk is 33, so `RuntimeShader` (API 33) is always available and no Canvas fallback is needed.
+ * On API < 33 the caller draws the same packed field with Canvas primitives.
  *
  * Uniforms:
  * - `header0`: originX, originY, pitch, scale
@@ -123,11 +126,33 @@ half4 main(float2 position) {
 }
 """
 
-    /**
-     * The one shared orb shader and paint. Main thread only: a glyph sets its uniforms and draws at
-     * once; a recorded draw keeps the native shader it was recorded with, since every uniform
-     * change makes a new native instance.
-     */
-    val orbShader: RuntimeShader by lazy { RuntimeShader(ACTIVITY_ORB_FIELD) }
-    val orbPaint: Paint by lazy { Paint().apply { shader = orbShader } }
+}
+
+internal interface AgentActivityOrbShader {
+    fun draw(canvas: Canvas, packed: AgentActivityOrb.Packed, side: Float)
+}
+
+internal fun newAgentActivityOrbShader(): AgentActivityOrbShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { AgentActivityOrbGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+@RequiresApi(33)
+private class AgentActivityOrbGpu : AgentActivityOrbShader {
+    private val shader = RuntimeShader(AgentActivityShaders.ACTIVITY_ORB_FIELD)
+    private val paint = Paint().apply { shader = this@AgentActivityOrbGpu.shader }
+
+    override fun draw(canvas: Canvas, packed: AgentActivityOrb.Packed, side: Float) {
+        shader.setFloatUniform("header0", packed.header0)
+        shader.setFloatUniform("header1", packed.header1)
+        shader.setFloatUniform("glowRGB", packed.glowRGB)
+        shader.setFloatUniform("neutral", packed.neutral)
+        shader.setFloatUniform("neutralCore", packed.neutralCore)
+        shader.setFloatUniform("accent", packed.accent)
+        shader.setFloatUniform("accentCore", packed.accentCore)
+        shader.setFloatUniform("cells", packed.cells)
+        canvas.drawRect(0f, 0f, side, side, paint)
+    }
 }

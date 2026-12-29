@@ -18,6 +18,7 @@ import android.content.Intent
 import android.os.Build
 import android.content.pm.PackageManager
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
@@ -49,6 +50,18 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
 
 enum class NotificationPermission { NotDetermined, Disabled, Enabled }
+
+internal fun resolveNotificationPermission(
+    sdkInt: Int,
+    notificationsEnabled: Boolean,
+    postNotificationsGranted: Boolean,
+    asked: Boolean,
+): NotificationPermission = when {
+    sdkInt < Build.VERSION_CODES.TIRAMISU -> if (notificationsEnabled) NotificationPermission.Enabled else NotificationPermission.Disabled
+    notificationsEnabled && postNotificationsGranted -> NotificationPermission.Enabled
+    asked -> NotificationPermission.Disabled
+    else -> NotificationPermission.NotDetermined
+}
 
 /** What a server notifies this phone about; [wire] is the server's push level. */
 @Serializable
@@ -212,15 +225,24 @@ class SessionNotifications internal constructor(private val tokens: PushTokenPro
 
     fun permissionStatus(): NotificationPermission {
         val context = dependency(AppContext)
-        if (NotificationManagerCompat.from(context).areNotificationsEnabled() &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        ) return NotificationPermission.Enabled
+        val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissionStatus33(context, enabled)
+        } else {
+            resolveNotificationPermission(Build.VERSION.SDK_INT, enabled, postNotificationsGranted = false, asked = false)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun permissionStatus33(context: Context, enabled: Boolean): NotificationPermission {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val asked = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean(ASKED, false)
-        return if (asked) NotificationPermission.Disabled else NotificationPermission.NotDetermined
+        return resolveNotificationPermission(Build.VERSION.SDK_INT, enabled, granted, asked)
     }
 
     /** Asks once (Android's dialog, from a see-through activity). */
     suspend fun requestPermission(): NotificationPermission {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return permissionStatus()
         if (permissionStatus() == NotificationPermission.NotDetermined) {
             val request = synchronized(lock) {
                 permissionRequest ?: CompletableDeferred<Boolean>().also { created ->

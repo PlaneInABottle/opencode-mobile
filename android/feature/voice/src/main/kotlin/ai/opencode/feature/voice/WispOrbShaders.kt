@@ -1,5 +1,13 @@
 package ai.opencode.feature.voice
 
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.ShaderBrush
+
 /**
  * Port of `WispOrb.metal`'s raster, `wispOrbFragment` (the lens, its shadow, every lit LED, the
  * rim light, mute ring, the bloom's feather and fade, and the dither), as an AGSL `RuntimeShader`.
@@ -211,4 +219,37 @@ half4 main(float2 position) {
   return half4(float4(rgb, alpha));
 }
 """
+}
+
+internal interface WispOrbShader {
+    fun setInputBuffer(bitmap: Bitmap)
+    fun setFloatUniform(name: String, a: Float, b: Float, c: Float, d: Float)
+    fun setFloatUniform(name: String, values: FloatArray)
+    fun brush(): ShaderBrush
+}
+
+internal fun newWispOrbShader(): WispOrbShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { WispOrbGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+@RequiresApi(33)
+private class WispOrbGpu : WispOrbShader {
+    private val shader = RuntimeShader(WispOrbShaders.wispOrbFragment)
+    private var cachedBrush: ShaderBrush? = null
+
+    override fun setInputBuffer(bitmap: Bitmap) {
+        val input = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
+        shader.setInputBuffer("cells", input)
+    }
+
+    override fun setFloatUniform(name: String, a: Float, b: Float, c: Float, d: Float) =
+        shader.setFloatUniform(name, a, b, c, d)
+
+    override fun setFloatUniform(name: String, values: FloatArray) = shader.setFloatUniform(name, values)
+
+    override fun brush(): ShaderBrush = cachedBrush ?: ShaderBrush(shader).also { cachedBrush = it }
 }

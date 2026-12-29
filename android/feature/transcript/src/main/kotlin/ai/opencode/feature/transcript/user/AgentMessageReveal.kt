@@ -4,7 +4,12 @@ import ai.opencode.core.motion.rememberReduceMotion
 import ai.opencode.core.ui.OpenCodeTheme
 import ai.opencode.feature.media.TranscriptMetrics
 import ai.opencode.feature.transcript.TranscriptTunables
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -20,10 +25,14 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * A message an agent sent (Voice, the delegator, another session, a parent spawning a subagent)
@@ -167,22 +176,110 @@ fun AgentMessageRevealLight(light: Double, corners: UserSurfaceCorners = UserSur
 
 /** The reveal light's shader, drawn into a surface's own bounds (shared by [AgentMessageRevealLight] and the bubble fill). */
 internal class AgentRevealGlow {
-    private val shader = RuntimeShader(AGENT_REVEAL_GLOW_AGSL)
-    private val brush = ShaderBrush(shader)
+    private val gpu: AgentRevealGlowShader? = newAgentRevealGlowShader()
 
     fun DrawScope.draw(light: Double, corners: UserSurfaceCorners, dark: Boolean) {
         if (light <= 1e-4) return
+        val backend = gpu
+        if (backend != null) backend.drawGlow(this, light, corners, dark) else drawFallback(light, corners, dark)
+    }
+
+    private fun DrawScope.drawFallback(light: Double, corners: UserSurfaceCorners, dark: Boolean) {
+        val px = density
+        val full = TranscriptMetrics.bubbleCornerRadius.value * px
+        val tight = UserMessageRun.tightRadius.value * px
+        val topRadius = if (corners.top) tight else full
+        val bottomRadius = if (corners.bottom) tight else full
+        val radii = floatArrayOf(full, full, topRadius, topRadius, bottomRadius, bottomRadius, full, full)
         val (lift, glow) = AgentMessageReveal.colors(dark)
-        val full = TranscriptMetrics.bubbleCornerRadius.value
-        val tight = UserMessageRun.tightRadius.value
-        shader.setFloatUniform("size", size.width, size.height)
-        shader.setFloatUniform("radii", full, full, if (corners.top) tight else full, if (corners.bottom) tight else full)
-        shader.setFloatUniform("density", density)
-        shader.setColorUniform("liftIn", lift.toArgb())
-        shader.setColorUniform("glowIn", glow.toArgb())
-        shader.setFloatUniform("fillLift", (AgentMessageReveal.fillLift * light).toFloat())
-        shader.setFloatUniform("innerGlow", (AgentMessageReveal.innerGlow * light).toFloat())
-        drawRect(brush)
+        val aLift = (AgentMessageReveal.fillLift * light).toFloat().coerceIn(0f, 1f)
+        val aGlow = (AgentMessageReveal.innerGlow * light).toFloat().coerceIn(0f, 1f)
+        if (aLift <= 1e-4f && aGlow <= 1e-4f) return
+        drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            val saved = native.save()
+            val path = Path().apply { addRoundRect(RectF(0f, 0f, size.width, size.height), radii, Path.Direction.CW) }
+            native.clipPath(path)
+            if (aLift > 1e-4f) {
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = lift.toArgb()
+                    alpha = (aLift * 255f).roundToInt().coerceIn(0, 255)
+                    style = Paint.Style.FILL
+                }
+                native.drawPath(path, fill)
+            }
+            if (aGlow > 1e-4f) {
+                val step = 1.5f * px
+                val maxInset = min(28f * px, min(size.width, size.height) * 0.5f)
+                val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = glow.copy(alpha = 1f).toArgb()
+                    style = Paint.Style.STROKE
+                    strokeWidth = step
+                }
+                var inset = 0f
+                while (inset < maxInset) {
+                    val mid = inset + step * 0.5f
+                    val left = mid
+                    val top = mid
+                    val right = size.width - mid
+                    val bottom = size.height - mid
+                    if (right <= left || bottom <= top) break
+                    val rl = (full - mid).coerceAtLeast(0f)
+                    val rt = (topRadius - mid).coerceAtLeast(0f)
+                    val rb = (bottomRadius - mid).coerceAtLeast(0f)
+                    val rr = (full - mid).coerceAtLeast(0f)
+                    val ring = Path().apply {
+                        addRoundRect(
+                            RectF(left, top, right, bottom),
+                            floatArrayOf(rl, rl, rt, rt, rb, rb, rr, rr),
+                            Path.Direction.CW,
+                        )
+                    }
+                    val depthDp = mid.toDouble() / px
+                    val shoulder = 1.0 - 0.24 * exp(-depthDp * depthDp / 5.5)
+                    val alpha = (aGlow.toDouble() * shoulder * exp(-depthDp / 7.0)).toFloat().coerceIn(0f, 1f)
+                    if (alpha > 0.002f) {
+                        glowPaint.alpha = (alpha * 255f).roundToInt().coerceIn(0, 255)
+                        native.drawPath(ring, glowPaint)
+                    }
+                    inset += step
+                }
+            }
+            native.restoreToCount(saved)
+        }
+    }
+}
+
+internal interface AgentRevealGlowShader {
+    fun drawGlow(scope: DrawScope, light: Double, corners: UserSurfaceCorners, dark: Boolean)
+}
+
+private fun newAgentRevealGlowShader(): AgentRevealGlowShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { AgentRevealGlowGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+@RequiresApi(33)
+private class AgentRevealGlowGpu : AgentRevealGlowShader {
+    private val shader = RuntimeShader(AGENT_REVEAL_GLOW_AGSL)
+    private val brush = ShaderBrush(shader)
+
+    override fun drawGlow(scope: DrawScope, light: Double, corners: UserSurfaceCorners, dark: Boolean) {
+        with(scope) {
+            val (lift, glow) = AgentMessageReveal.colors(dark)
+            val full = TranscriptMetrics.bubbleCornerRadius.value
+            val tight = UserMessageRun.tightRadius.value
+            shader.setFloatUniform("size", size.width, size.height)
+            shader.setFloatUniform("radii", full, full, if (corners.top) tight else full, if (corners.bottom) tight else full)
+            shader.setFloatUniform("density", density)
+            shader.setColorUniform("liftIn", lift.toArgb())
+            shader.setColorUniform("glowIn", glow.toArgb())
+            shader.setFloatUniform("fillLift", (AgentMessageReveal.fillLift * light).toFloat())
+            shader.setFloatUniform("innerGlow", (AgentMessageReveal.innerGlow * light).toFloat())
+            drawRect(brush)
+        }
     }
 }
 

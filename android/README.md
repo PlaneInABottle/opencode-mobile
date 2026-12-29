@@ -11,7 +11,20 @@ We don't accept pull requests from outside contributors. Open an
 [issue](https://github.com/anomalyco/opencode-mobile/issues) instead: our agent triages every
 issue automatically and the team picks up the work.
 
-## Try it on Android
+## Android 12 fork (m51)
+
+This unofficial build targets Android 12 and newer. Download the single APK from
+[the fork’s latest release](https://github.com/PlaneInABottle/opencode-mobile/releases/latest)
+or add `https://github.com/PlaneInABottle/opencode-mobile` in Obtainium.
+Check the package name: `com.planeinabottle.opencodemobile`. It has its own signing key
+and installs alongside the upstream app. Use this fork for updates; no uninstall is needed.
+
+On Android 12, the app follows the system language, uses simpler graphics for shader
+effects and hides in-app dictation. Keyboard input and voice calls are separate.
+Push notifications remain opt-in; delivery with the fork’s package and signing key
+is unverified. Use QR pairing or manual server entry.
+
+## Try the upstream app (not the Android 12 fork)
 
 **From Google Play (Anomaly team):** open
 https://play.google.com/apps/internaltest/4698009188042349382 with your @anoma.ly Google

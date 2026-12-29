@@ -4,6 +4,7 @@ import ai.opencode.core.dependencies.AppContext
 import ai.opencode.core.dependencies.dependency
 import ai.opencode.core.strings.localized
 import android.content.pm.PackageManager
+import android.os.Build
 
 /**
  * What's running, “Version 0.2.3 (226) · ec7d822”. Android reads the package's version name and
@@ -24,10 +25,17 @@ data class AppVersion(val version: String, val build: String, val commit: String
 
         private fun read(): AppVersion = runCatching {
             val context = dependency(AppContext)
-            val pm = context.packageManager
-            val info = pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
+            val info = packageInfo(context.packageManager, context.packageName)
             val commit = info.applicationInfo?.metaData?.getString("opencode.commit")?.takeIf { it.isNotEmpty() }
             AppVersion(info.versionName ?: "?", info.longVersionCode.toString(), commit)
         }.getOrElse { AppVersion("?", "?", null) }
+
+        @Suppress("DEPRECATION")
+        private fun packageInfo(pm: PackageManager, packageName: String) =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
+            } else {
+                pm.getPackageInfo(packageName, PackageManager.GET_META_DATA)
+            }
     }
 }

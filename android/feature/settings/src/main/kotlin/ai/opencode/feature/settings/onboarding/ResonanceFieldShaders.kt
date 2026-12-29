@@ -1,5 +1,11 @@
 package ai.opencode.feature.settings.onboarding
 
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RuntimeShader
+import android.os.Build
+import androidx.annotation.RequiresApi
+
 /**
  * The field's ground: paper or black, a whisper of light pooled under the mark, the failure's
  * ember, and a step of dither. Premultiplied; [ground] fades it out over the camera.
@@ -106,3 +112,71 @@ half4 main(float2 fragCoord) {
     return half4(layer * alpha);
 }
 """
+
+internal interface ResonanceFieldShader {
+    fun drawGround(canvas: Canvas, frame: ResonanceFieldFrame, width: Float, height: Float)
+    fun drawMark(canvas: Canvas, frame: ResonanceFieldFrame, width: Float, height: Float)
+}
+
+internal fun newResonanceFieldShader(): ResonanceFieldShader? {
+    if (Build.VERSION.SDK_INT >= 33) {
+        return try { ResonanceFieldGpu() } catch (_: Throwable) { null }
+    }
+    return null
+}
+
+@RequiresApi(33)
+private class ResonanceFieldGpu : ResonanceFieldShader {
+    private val ground = RuntimeShader(ResonanceGroundShaderSource)
+    private val mark = RuntimeShader(ResonanceMarkShaderSource)
+    private val groundPaint = Paint()
+    private val markPaint = Paint()
+
+    override fun drawGround(canvas: Canvas, frame: ResonanceFieldFrame, width: Float, height: Float) {
+        if (frame.over >= 1f) return
+        val c = frame.cells
+        val k = frame.density
+        val wc = ResonanceFieldCells.sat(c.wc)
+        val we = ResonanceFieldCells.sat(c.we)
+        ground.setFloatUniform("k", k)
+        ground.setFloatUniform("mc", c.markX, c.markY)
+        ground.setFloatUniform("dark", frame.dark)
+        ground.setFloatUniform("wc", wc)
+        ground.setFloatUniform("we", we)
+        ground.setFloatUniform("vis", frame.visible)
+        ground.setFloatUniform("ground", 1f - frame.over)
+        ground.setFloatUniform("paper", frame.paperR, frame.paperG, frame.paperB)
+        ground.setFloatUniform("ember", frame.emberR, frame.emberG, frame.emberB)
+        groundPaint.shader = ground
+        canvas.drawRect(0f, 0f, width, height, groundPaint)
+    }
+
+    override fun drawMark(canvas: Canvas, frame: ResonanceFieldFrame, width: Float, height: Float) {
+        val c = frame.cells
+        val k = frame.density
+        val wc = ResonanceFieldCells.sat(c.wc)
+        val we = ResonanceFieldCells.sat(c.we)
+        val markAlpha = frame.visible * (1f - frame.over)
+        if (markAlpha <= 0.002f) return
+        mark.setFloatUniform("k", k)
+        mark.setFloatUniform("mc", c.markX, c.markY)
+        mark.setFloatUniform("mu", ResonanceFieldRenderer.MU.toFloat())
+        mark.setFloatUniform("dark", frame.dark)
+        mark.setFloatUniform("wp", ResonanceFieldCells.sat(c.wp))
+        mark.setFloatUniform("wc", wc)
+        mark.setFloatUniform("we", we)
+        mark.setFloatUniform("vis", 1f)
+        mark.setFloatUniform("tc", c.sinceConnected)
+        mark.setFloatUniform("te", c.sinceError)
+        mark.setFloatUniform("phase", c.markPhase)
+        mark.setFloatUniform("breath", c.breathPhase)
+        mark.setFloatUniform("alpha", markAlpha)
+        mark.setFloatUniform("ember", frame.emberR, frame.emberG, frame.emberB)
+        markPaint.shader = mark
+        val cx = c.markX * k
+        val cy = c.markY * k
+        val reachX = (2f * ResonanceFieldRenderer.MU.toFloat() + ResonanceFieldRenderer.MARK_GLOW) * k
+        val reachY = (2.5f * ResonanceFieldRenderer.MU.toFloat() + ResonanceFieldRenderer.MARK_GLOW) * k
+        canvas.drawRect(cx - reachX, cy - reachY, cx + reachX, cy + reachY, markPaint)
+    }
+}

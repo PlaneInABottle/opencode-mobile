@@ -12,6 +12,8 @@ dependencies {
     api(project(":feature:media"))
     implementation(libs.coil.compose)
     implementation(libs.jlatexmath.android)
+    // Compose BackHandler fallback for selection Back on Android 12.
+    implementation(libs.androidx.activity.compose)
     // android.icu (time stamps), MimeTypeMap/Uri/ClipData (drag payloads) in JVM tests.
     testImplementation(libs.robolectric)
 }

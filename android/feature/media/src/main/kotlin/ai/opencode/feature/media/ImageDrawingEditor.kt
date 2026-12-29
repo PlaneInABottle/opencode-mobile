@@ -29,6 +29,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
 import android.view.MotionEvent
 import android.view.View
 import androidx.compose.animation.core.animateFloatAsState
@@ -513,7 +514,8 @@ private class InkCanvas(context: Context) : View(context) {
         for (i in 0 until event.historySize) append(imagePoint(event.getHistoricalX(index, i), event.getHistoricalY(index, i)))
         append(imagePoint(event.getX(index), event.getY(index)))
         if (event.actionMasked != MotionEvent.ACTION_MOVE && event.actionIndex == index) {
-            if (event.flags and MotionEvent.FLAG_CANCELED == 0) commit(ImageDrawing.Stroke(liveInk, points.toList()))
+            val canceled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.flags and MotionEvent.FLAG_CANCELED) != 0
+            if (!canceled) commit(ImageDrawing.Stroke(liveInk, points.toList()))
             live = null
         }
     }
