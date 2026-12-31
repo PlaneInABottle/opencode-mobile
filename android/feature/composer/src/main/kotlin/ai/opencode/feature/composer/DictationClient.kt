@@ -52,11 +52,13 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * On-device dictation through Android's `SpeechRecognizer` (the on-device recognizer when the
+ * Android 12 uses bundled TinyASR. Newer versions use Android's `SpeechRecognizer` (the on-device recognizer when the
  * device has one, else the default service preferring offline), fed the app's own microphone audio
  * so the mic goes live at the touch and streams live partial results.
  */
 class DictationClient(
+    /** Local dictation never attaches audio or sends on release. */
+    val draftOnly: Boolean = false,
     /**
      * Readies the speech model so the first mic press doesn't stall behind it. Safe to call
      * repeatedly. Never installs anything: on Android installing the on-device language raises a
@@ -87,8 +89,9 @@ class DictationClient(
     val holdsAudio: () -> Boolean = { false },
 ) {
     companion object Key : DependencyKey<DictationClient> {
+        val usesTurkishDictation: Boolean get() = Build.VERSION.SDK_INT in Build.VERSION_CODES.S until Build.VERSION_CODES.TIRAMISU
         override val liveValue: DictationClient by lazy {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            if (usesTurkishDictation && !android.os.Process.is64Bit()) {
                 return@lazy DictationClient(start = { _ -> throw DictationError.AndroidVersionUnsupported() })
             }
             val context = dependency(AppContext)
@@ -96,6 +99,7 @@ class DictationClient(
             val permission = dependency(DictationPermissionClient)
             val live = LiveDictation(DictationEngine.live(context, audio, permission))
             DictationClient(
+                draftOnly = usesTurkishDictation,
                 prepare = { live.prepare() },
                 begin = { live.begin(it) },
                 start = { live.start(it) },
@@ -270,8 +274,7 @@ class DictationEngine(
                 startCapture = { input, onEvent -> LiveCapture.start(context, audio, input, onEvent) },
                 releaseSession = { end, owner -> audio.release(end, owner) },
                 loadModel = { install ->
-                    val setup = speech ?: throw DictationError.AndroidVersionUnsupported()
-                    setup.loadedModel(install)
+                    speech?.loadedModel(install) ?: turkishDictation(context.applicationContext)
                 },
             )
         }

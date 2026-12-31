@@ -30,6 +30,7 @@ import ai.opencode.feature.composer.ComposerSideMargins
 import ai.opencode.feature.composer.ComposerSwipeDown
 import ai.opencode.feature.composer.ComposerSwipeOwnership
 import ai.opencode.feature.composer.ComposerTextInput
+import ai.opencode.feature.composer.DictationClient
 import ai.opencode.feature.composer.DictationDrag
 import ai.opencode.feature.composer.DictationFeature
 import ai.opencode.feature.composer.DictationLatency
@@ -66,7 +67,6 @@ import ai.opencode.server.model.OpenCodeQueuedInput
 import ai.opencode.server.model.OpenCodeTranscriptItem
 import ai.opencode.server.model.PastedText
 import android.content.res.Configuration
-import android.os.Build
 import android.os.Process
 import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
@@ -769,8 +769,7 @@ internal class SessionComposerEnv(
     /** iOS `hasCall`: the screen's own call or its root's. */
     val hasCall: Boolean get() = s.hasCall || callStore != null
 
-    /** Dictation needs Android 13's on-device speech APIs; [showsMic] is only the setting. */
-    val canDictate: Boolean get() = showsMic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val canDictate: Boolean get() = showsMic && (!DictationClient.usesTurkishDictation || android.os.Process.is64Bit())
 
     val messageFieldFocused: Boolean get() = host.messageFieldFocused
 
@@ -2040,8 +2039,13 @@ private fun SessionComposerEnv.Composer() {
                         } else {
                             Offset((mic.center.x - barOrigin.x) / density.density, (mic.center.y - barOrigin.y) / density.density)
                         }
+                        val preview = if (DictationClient.usesTurkishDictation) {
+                            val words by store.observe { if (it.dictationHold != null) it.dictation.transcript(it.draft) else "" }
+                            words
+                        } else null
                         DictationScopeBar(
                             pose = dictationPose(hold),
+                            preview = preview,
                             // The bar's ↑ answers the request; it never steers.
                             isRunning = s.isRunning && bar == null,
                             micCenter = micCenter,

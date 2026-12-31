@@ -1,5 +1,6 @@
 package ai.opencode.feature.session
 
+import ai.opencode.core.ui.OpenCodeTextStyles
 import ai.opencode.feature.composer.DictationDrag
 import ai.opencode.feature.composer.DictationHoldTracker
 import ai.opencode.core.R as CoreR
@@ -272,6 +273,7 @@ fun DictationBarPresence(
 @Composable
 fun DictationScopeBar(
     pose: DictationBarPose,
+    preview: String?,
     isRunning: Boolean,
     micCenter: Offset?,
     onStop: () -> Unit,
@@ -302,13 +304,14 @@ fun DictationScopeBar(
         if (p.lockedBySliding || !recent) action()
     }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val draftOnly = preview != null
     val slot = DictationBarPose.slot
     val leadingInset = if (p.isHolding) 84f else 6 + slot + 2
     val edgeDistance = if (micCenter == null) 0f else if (rtl) micCenter.x else width - micCenter.x
     val trailingInset = if (p.isHolding && micCenter != null && width > 0) {
         max(6f, edgeDistance + 48 - min(0f, p.follow.x))
     } else {
-        6 + slot * 2 + DictationBarPose.spacing + 2
+        if (draftOnly) 6 + slot + 2 else 6 + slot * 2 + DictationBarPose.spacing + 2
     }
     val guidesAlpha by animateFloatAsState(
         if (p.guidesShown) 1f else 0f,
@@ -321,11 +324,44 @@ fun DictationScopeBar(
             .heightIn(min = 48.dp)
             .onSizeChanged { width = it.width / density.density },
     ) {
-        DotScopeView(
-            mode = if (rtl) DotScopeMode.Dictation(trailingInset, leadingInset, DictationLevelSource) else DotScopeMode.Dictation(leadingInset, trailingInset, DictationLevelSource),
-            // 6 dp past the bar on every side, as its insets count.
-            modifier = Modifier.matchParentSize().outset(6.dp).alpha(scopeAlpha),
-        )
+        if (draftOnly && p.isFinishing) {
+            Row(
+                Modifier.align(Alignment.Center).padding(horizontal = slot.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!p.isLocked) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = OpenCodeTheme.colors.text, strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    stringResource(R.string.session_dictation_finishing_description),
+                    style = OpenCodeTextStyles.footnote,
+                    color = OpenCodeTheme.colors.secondaryText,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            val showPreview = preview != null && density.fontScale <= 1.4f
+            if (showPreview) {
+                val language = remember { java.util.Locale.forLanguageTag("tr").let { it.getDisplayLanguage(it) } }
+                Text(
+                    when {
+                        p.cancelArmed -> stringResource(CoreR.string.common_cancel)
+                        p.phase == DictationFeature.Phase.Preparing -> stringResource(R.string.session_dictation_preparing)
+                        else -> preview.orEmpty().ifBlank { language }
+                    },
+                    modifier = Modifier.align(Alignment.TopCenter).padding(start = leadingInset.dp, end = trailingInset.dp),
+                    style = OpenCodeTextStyles.footnote,
+                    color = OpenCodeTheme.colors.text,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.StartEllipsis,
+                )
+            }
+            DotScopeView(
+                mode = if (rtl) DotScopeMode.Dictation(trailingInset, leadingInset, DictationLevelSource) else DotScopeMode.Dictation(leadingInset, trailingInset, DictationLevelSource),
+                modifier = Modifier.matchParentSize().padding(top = if (showPreview) 22.dp else 0.dp).outset(6.dp).alpha(scopeAlpha),
+            )
+        }
         Row(Modifier.matchParentSize(), verticalAlignment = Alignment.CenterVertically) {
             // The composer's × beneath takes these touches.
             Spacer(Modifier.width(slot.dp))
@@ -355,38 +391,40 @@ fun DictationScopeBar(
                     onClick = { guarded(onStop) },
                 )
             }
-            Spacer(Modifier.width(DictationBarPose.spacing.dp))
-            DictationLockedReveal(isLocked = p.isLocked, reducedMotion = p.reducedMotion) {
-                val sendLabel = if (p.isSending) stringResource(R.string.session_sending_message_description) else stringResource(CoreR.string.common_send)
-                val button: @Composable (Modifier, Boolean) -> Unit = { extra, tappable ->
-                    RoundBarButton(
-                        symbol = SFSymbol.ArrowUp,
-                        foreground = OpenCodeTheme.colors.sendButtonForeground,
-                        background = OpenCodeTheme.colors.sendButtonBackground,
-                        diameter = diameter,
-                        glyph = 18f,
-                        showsProgress = p.isSending,
-                        enabled = p.isLocked && !p.isSending,
-                        label = sendLabel,
-                        hidden = !p.isLocked || p.isLeaving,
-                        order = 1f,
-                        modifier = extra,
-                        tappable = tappable,
-                        onClick = { guarded { onSend(OpenCodeDelivery.Steer) } },
-                    )
-                }
-                if (isRunning || offersDelivery) {
-                    // Like the composer's Send mid-run: a fresh touch on ↑ opens the menu.
-                    DeliveryMenu(
-                        onSend = { delivery -> guarded { onSend(delivery) } },
-                        enabled = p.isLocked && !p.isSending,
-                        clickLabel = if (isRunning) stringResource(R.string.session_delivery_steer_label) else null,
-                        longClickLabel = if (isRunning) stringResource(R.string.session_delivery_queue_label) else null,
-                    ) { menuModifier ->
-                        button(menuModifier, false)
+            if (!draftOnly) {
+                Spacer(Modifier.width(DictationBarPose.spacing.dp))
+                DictationLockedReveal(isLocked = p.isLocked, reducedMotion = p.reducedMotion) {
+                    val sendLabel = if (p.isSending) stringResource(R.string.session_sending_message_description) else stringResource(CoreR.string.common_send)
+                    val button: @Composable (Modifier, Boolean) -> Unit = { extra, tappable ->
+                        RoundBarButton(
+                            symbol = SFSymbol.ArrowUp,
+                            foreground = OpenCodeTheme.colors.sendButtonForeground,
+                            background = OpenCodeTheme.colors.sendButtonBackground,
+                            diameter = diameter,
+                            glyph = 18f,
+                            showsProgress = p.isSending,
+                            enabled = p.isLocked && !p.isSending,
+                            label = sendLabel,
+                            hidden = !p.isLocked || p.isLeaving,
+                            order = 1f,
+                            modifier = extra,
+                            tappable = tappable,
+                            onClick = { guarded { onSend(OpenCodeDelivery.Steer) } },
+                        )
                     }
-                } else {
-                    button(Modifier, true)
+                    if (isRunning || offersDelivery) {
+                        // Like the composer's Send mid-run: a fresh touch on ↑ opens the menu.
+                        DeliveryMenu(
+                            onSend = { delivery -> guarded { onSend(delivery) } },
+                            enabled = p.isLocked && !p.isSending,
+                            clickLabel = if (isRunning) stringResource(R.string.session_delivery_steer_label) else null,
+                            longClickLabel = if (isRunning) stringResource(R.string.session_delivery_queue_label) else null,
+                        ) { menuModifier ->
+                            button(menuModifier, false)
+                        }
+                    } else {
+                        button(Modifier, true)
+                    }
                 }
             }
         }
@@ -570,7 +608,7 @@ fun DictationHoldLayer(
         Motion.microIn.animation(if (arriving) MotionPhase.Enter else MotionPhase.Exit, p.reducedMotion)
     val guides by animateFloatAsState(if (p.guidesShown) 1f else 0f, micro(p.guidesShown), label = "holdGuides")
     // Locked or sent, the circle and the target leave where they are.
-    val shown = !p.isLocked && !p.isSentFromHold && !p.isLeaving
+    val shown = !p.isLocked && !p.isFinishing && !p.isLeaving
     val circleAlpha by animateFloatAsState(if (shown) 1f else 0f, micro(shown), label = "holdCircleAlpha")
     val circleScale by animateFloatAsState(
         if (p.reducedMotion || shown) 1f else if (p.isSentFromHold) 0.5f else 0.8f,

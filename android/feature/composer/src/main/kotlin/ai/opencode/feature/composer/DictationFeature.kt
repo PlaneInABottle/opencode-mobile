@@ -264,6 +264,7 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
             }
 
             Action.SendTapped, Action.QueueTapped -> {
+                if (dictation.draftOnly) return finish(state, send = null, dictation = dictation)
                 val delivery = if (action == Action.QueueTapped) OpenCodeDelivery.Queue else OpenCodeDelivery.Steer
                 if (state.phase == Phase.Finishing(send = null)) {
                     // Send after Stop, while the last words are still landing: they go
@@ -308,7 +309,7 @@ object DictationFeature : Reducer<DictationFeature.State, DictationFeature.Actio
         // was already typed. The base lives in state: a session switch moves the
         // recording to a composer with other text.
         val recording = state.recording
-        val input = DictationInput(capturesAudio)
+        val input = DictationInput(capturesAudio && !dictation.draftOnly)
         val press = dictation.begin(input)
         val next = state.copy(error = null, phase = Phase.Preparing, base = State.base(after = draft), press = press)
         val effect = Effect.run<Action>(

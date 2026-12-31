@@ -140,7 +140,7 @@ private fun SessionFeature.micPressReleased(state: State): Reduced<State, Action
     }
     if (state.dictationPhase != DictationFeature.Phase.Recording) return Reduced(state)
     haptics.play(Haptic.tap)
-    return finishDictation(state, send = OpenCodeDelivery.Steer)
+    return finishDictation(state, send = if (dictation.draftOnly) null else OpenCodeDelivery.Steer)
 }
 
 private fun SessionFeature.sceneEnteredBackground(state: State): Reduced<State, Action> {

@@ -7,6 +7,7 @@ import ai.opencode.feature.voice.FloatingCallCenter
 import ai.opencode.feature.voice.floatingCallButton
 import ai.opencode.feature.composer.ComposerKeyboardReveal
 import ai.opencode.feature.composer.LocalComposerKeyboardMorph
+import ai.opencode.feature.composer.DictationClient
 import ai.opencode.feature.composer.MicPressCallbacks
 import ai.opencode.feature.composer.RequestBar
 import ai.opencode.core.motion.Motion
@@ -419,7 +420,9 @@ private fun SessionComposerEnv.HoldToDictate(label: String, content: @Composable
         onLocked = { store.send(Action.micPressLocked) },
         onInterrupted = { store.send(Action.micPressInterrupted) },
     )
-    val dictateHint = stringResource(R.string.session_dictate_message_hint)
+    val dictateHint = stringResource(
+        if (DictationClient.usesTurkishDictation) R.string.session_dictation_stop_recording_hint else R.string.session_dictate_message_hint,
+    )
     Box(
         Modifier
             // :feature:composer's press: recording starts at the first touch; tap vs hold is decided at the lift.
@@ -585,6 +588,7 @@ internal fun SessionComposerEnv.DictationTrailingControls(controls: ComposerCont
                 glyphSize = 24.dp,
             )
         }
+        if (DictationClient.usesTurkishDictation) return@Row
         val sendEnabled = !controls.isFinishing && canSend && !host.isImportingImages
         Box(
             Modifier

@@ -217,6 +217,7 @@ Google's libwebrtc), jlatexmath (transcript; iOS's Markdown and highlighter are
 self-written, so port them first and use a library only where iOS did, e.g. SwiftMath →
 jlatexmath), Firebase Messaging (push; keep it behind an interface until credentials exist).
 Add a new library only with a one-line justification here.
+- TinyASR c2e03f26 + Silero VAD (composer): offline Turkish mic input on 64-bit Android 12, which lacks Android 13’s recognizer audio pipe. Rebuild with `bash scripts/tinyasr/build.sh <checkout>`.
 - `com.google.zxing:core` (settings): decodes the pairing QR from CameraX frames, as iOS's
   AVFoundation QR metadata output does; pure Java, no Play services (ML Kit would need them).
 - `androidx.media3:media3-exoplayer` (voice): plays an agent's audio on a call (iOS `CallAudioPlayer` uses AVAudioPlayerNode on the call's engine); ExoPlayer streams and decodes what MediaPlayer can't, on the call's voice-communication attributes.

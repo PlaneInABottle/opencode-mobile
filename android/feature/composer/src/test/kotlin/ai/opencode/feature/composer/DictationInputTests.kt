@@ -10,6 +10,23 @@ import org.junit.Test
  * "whose samples all convert to `value`" is simply filled with it.
  */
 class DictationInputTests {
+    @Test fun turkishWordsReplaceOnlyTheUncommittedTail() {
+        val transcript = TurkishTranscript()
+        assertEquals("Bugün iyi", transcript.update("""[{"type":"partial","open":[{"text":"Bugün"}],"tail":[{"text":"iyi"}]}]"""))
+        assertEquals("Bugün güzel", transcript.update("""[{"type":"commit","words":[{"text":"Bugün"}]},{"type":"partial","open":[],"tail":[{"text":"güzel"}]}]"""))
+        assertEquals("Bugün güzel.", transcript.update("""[{"type":"commit","words":[{"text":"güzel."}]},{"type":"partial","open":[],"tail":[]}]"""))
+    }
+
+    @Test fun localDictationNeverRetainsAWavEvenWhenAudioIsRequested() {
+        lateinit var input: DictationInput
+        val client = DictationClient(draftOnly = true, begin = { input = it; 1 })
+        DictationFeature.start(DictationFeature.State(), "", client, capturesAudio = true)
+        input.connect(BufferConverter(micFormat, analyzerFormat), Stream())
+        input.append(buffer(42))
+        input.end()
+        assertEquals(null, input.takeAudio())
+    }
+
     private val micFormat = DictationAudioFormat(sampleRate = 48_000, channelCount = 1)
     private val analyzerFormat = DictationAudioFormat(sampleRate = 16_000, channelCount = 1)
 

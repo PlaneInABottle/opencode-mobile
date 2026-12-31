@@ -62,6 +62,38 @@ import org.junit.Test
  * a fake microphone and model.
  */
 class SessionFeatureTestsDictation {
+    @Test fun localDictationReleasesIntoDraftWithoutSending() = sessionTest { h ->
+        val feed = Channel<String>(Channel.UNLIMITED)
+        val session = testSession()
+        val sent = CompletableDeferred<Pair<String, List<OpenCodeOutgoingAttachment>>>()
+        val store = h.store(h.makeState(session = session, draft = "Not:")) {
+            this[DictationClient] = DictationClient(
+                draftOnly = true,
+                start = { feed },
+                stop = { feed.trySend("Bugün hava güzel."); feed.close() },
+            )
+            sendClient(session, "Düzeltilmiş not")
+            this[OpenCodeClient] = this[OpenCodeClient].copy(
+                sendPrompt = { _, _, text, attachments, _, _, _ -> sent.complete(text to attachments) },
+            )
+        }
+        store.exhaustive = false
+        store.send(Action.micPressBegan)
+        store.receive(Action.dictationReady)
+        store.send(Action.micPressReleased)
+        assertEquals(DictationFeature.Phase.Finishing(send = null), store.state.dictationPhase)
+        store.receive(Action.dictationStopped(errorMessage = null))
+        assertEquals("Not: Bugün hava güzel.", store.state.draft)
+        assertFalse(store.state.hasLiveDictation)
+        assertFalse(sent.isCompleted)
+        store.send(Action.Binding(BindingAction.Draft("Düzeltilmiş not")))
+        store.send(Action.SendTapped)
+        store.finish()
+        assertTrue(sent.isCompleted)
+        assertEquals("Düzeltilmiş not", sent.await().first)
+        assertTrue(sent.await().second.isEmpty())
+    }
+
     private val sentID = FailedSendsSupport.sentID
 
     private fun DependencyValues.Builder.sendClient(session: ai.opencode.server.model.OpenCodeSession, expectedText: String) {

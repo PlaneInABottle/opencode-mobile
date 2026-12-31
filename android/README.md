@@ -20,7 +20,15 @@ Check the package name: `com.planeinabottle.opencodemobile`. It has its own sign
 and installs alongside the upstream app. Use this fork for updates; no uninstall is needed.
 
 On Android 12, the app follows the system language, uses simpler graphics for shader
-effects and hides in-app dictation. Keyboard input and voice calls are separate.
+effects and supports offline Turkish dictation on arm64-v8a and x86_64. Hold the mic
+and release to insert text, slide left to cancel, or tap / slide up to record hands-free
+and press Stop. Review the draft and tap Send. Dictation audio stays in memory on the device;
+voice calls are separate. Android 13+ keeps the platform recognizer.
+
+The APK includes [TinyASR](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84)
+and its Turkish/Azerbaijani pack (Apache 2.0), plus Silero VAD (MIT). No model download
+or Rust toolchain is needed for normal builds. See `scripts/tinyasr/build.sh` for the JNI rebuild.
+
 Push notifications remain opt-in; delivery with the fork’s package and signing key
 is unverified. Use QR pairing or manual server entry.
 

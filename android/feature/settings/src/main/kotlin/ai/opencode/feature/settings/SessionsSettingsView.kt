@@ -92,13 +92,15 @@ fun SessionsSettingsView(store: SettingsStore) {
                 onCheckedChange = { send(HomeSettingsFeature.Action.DictationChanged(it)) },
             )
         }
-        settingsSection(key = "send-voice-as-audio", footer = footerText(audioFooter)) {
-            SettingsToggleRow(
-                stringResource(R.string.settings_sessions_send_voice_as_audio),
-                checked = sendVoiceAsAudio,
-                onCheckedChange = { send(HomeSettingsFeature.Action.SendVoiceAsAudioChanged(it)) },
-                enabled = dictation,
-            )
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            settingsSection(key = "send-voice-as-audio", footer = footerText(audioFooter)) {
+                SettingsToggleRow(
+                    stringResource(R.string.settings_sessions_send_voice_as_audio),
+                    checked = sendVoiceAsAudio,
+                    onCheckedChange = { send(HomeSettingsFeature.Action.SendVoiceAsAudioChanged(it)) },
+                    enabled = dictation,
+                )
+            }
         }
         settingsSection(key = "transcript", header = transcriptHeader) {
             VerbosityRow(verbosity) { send(HomeSettingsFeature.Action.TranscriptVerbosityChanged(it)) }
